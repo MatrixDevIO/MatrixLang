@@ -8,6 +8,73 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* 平台相关的高精度计时 / 睡眠 / 目录扫描
+ * （Windows 实现见 syswin.c，POSIX 在下方内联） */
+#if defined(_WIN32)
+double mx_monotonic_sec(void);
+void mx_sleep_ms(double ms);
+#else
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <time.h>
+
+int mx_exe_path(char *out, size_t out_size) {
+    if (!out || out_size == 0) return 0;
+    ssize_t n = readlink("/proc/self/exe", out, out_size - 1);
+    if (n > 0) {
+        out[n] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+double mx_monotonic_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+void mx_sleep_ms(double ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000.0);
+    req.tv_nsec = (long)((ms - (double)req.tv_sec * 1000.0) * 1e6);
+    nanosleep(&req, NULL);
+}
+
+void mx_scan_dir(const char *path, MxDirEntryFn fn, void *ctx) {
+    if (!path || !fn) return;
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int is_dir = 0;
+        /* 尽力判断条目是否为目录 */
+        char full[4096];
+        snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) == 0) is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        fn(ctx, ent->d_name, is_dir);
+    }
+    closedir(d);
+}
+
+int mx_make_dir(const char *path) {
+    if (!path || !*path) return 0;
+    return (mkdir(path, 0755) == 0 || errno == EEXIST) ? 1 : 0;
+}
+
+int mx_is_dir(const char *path) {
+    if (!path || !*path) return 0;
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+#endif
 
 static int arg_error(Interp *in, int line, const char *fmt, ...) {
     va_list args;
@@ -43,6 +110,41 @@ static int bf_print(Interp *in, int argc, Value *args, Value self, Value *out) {
     }
     sb_putc(&sb, '\n');
     write_text(in, sb.data);
+    *out = mx_nil();
+    return MX_OK;
+}
+
+/* 不换行输出：write(...) 依次输出各参数，以空格分隔 */
+static int bf_write(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < argc; i++) {
+        if (i) sb_putc(&sb, ' ');
+        if (args[i].type == VAL_STRING) {
+            sb_puts(&sb, str_of(args[i]));
+        } else {
+            mx_to_string(args[i], &sb);
+        }
+    }
+    write_text(in, sb.data);
+    fflush(in->out);
+    *out = mx_nil();
+    return MX_OK;
+}
+
+/* 输出到标准错误：eprint(...) */
+static int bf_eprint(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)self;
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < argc; i++) {
+        if (i) sb_putc(&sb, ' ');
+        if (args[i].type == VAL_STRING) sb_puts(&sb, str_of(args[i]));
+        else mx_to_string(args[i], &sb);
+    }
+    sb_putc(&sb, '\n');
+    fputs(sb.data, stderr);
     *out = mx_nil();
     return MX_OK;
 }
@@ -744,6 +846,431 @@ static int bf_write_file(Interp *in, int argc, Value *args, Value self, Value *o
     return MX_OK;
 }
 
+/* ---------------------- 扩展文件 / 目录 IO ---------------------- */
+
+/* append_file(path, content) -> bool 追加文本到文件 */
+static int bf_append_file(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 2 || args[0].type != VAL_STRING || args[1].type != VAL_STRING) {
+        return arg_error(in, 0, "append_file() expects a path and content");
+    }
+    FILE *f = fopen(str_of(args[0]), "ab");
+    if (!f) return arg_error(in, 0, "Cannot append to file: %s", str_of(args[0]));
+    const char *text = str_of(args[1]);
+    fwrite(text, 1, strlen(text), f);
+    fclose(f);
+    *out = mx_bool(1);
+    return MX_OK;
+}
+
+/* read_lines(path) -> list  按行读取（去掉行尾换行符） */
+static int bf_read_lines(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "read_lines() expects a path");
+    }
+    FILE *f = fopen(str_of(args[0]), "rb");
+    if (!f) return arg_error(in, 0, "Cannot open file: %s", str_of(args[0]));
+    Value list = mx_new_list();
+#if defined(_WIN32)
+    /* MSVC 无 getline，手工读行 */
+    int c;
+    StrBuf sb;
+    sb_init(&sb);
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '\n') {
+            if (sb.len > 0 && sb.data[sb.len - 1] == '\r') sb.len--, sb.data[sb.len] = '\0';
+            mx_list_push(list, mx_string_n(sb.data, sb.len));
+            sb.len = 0; sb.data[0] = '\0';
+        } else {
+            sb_putc(&sb, (char)c);
+        }
+    }
+    if (sb.len > 0) mx_list_push(list, mx_string_n(sb.data, sb.len));
+#else
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) != -1) {
+        if (n > 0 && line[n - 1] == '\n') n--;
+        if (n > 0 && line[n - 1] == '\r') n--;
+        mx_list_push(list, mx_string_n(line, (size_t)n));
+    }
+    free(line);
+#endif
+    fclose(f);
+    *out = list;
+    return MX_OK;
+}
+
+/* write_lines(path, list) -> bool 将列表元素逐行写入 */
+static int bf_write_lines(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 2 || args[0].type != VAL_STRING || args[1].type != VAL_LIST) {
+        return arg_error(in, 0, "write_lines() expects a path and a list");
+    }
+    FILE *f = fopen(str_of(args[0]), "wb");
+    if (!f) return arg_error(in, 0, "Cannot write file: %s", str_of(args[0]));
+    ListObj *l = (ListObj *)args[1].as.obj;
+    for (int i = 0; i < l->count; i++) {
+        StrBuf sb;
+        sb_init(&sb);
+        mx_to_string(l->items[i], &sb);
+        fputs(sb.data, f);
+        fputc('\n', f);
+    }
+    fclose(f);
+    *out = mx_bool(1);
+    return MX_OK;
+}
+
+/* list_dir(path) -> list of {name, is_dir} */
+static void collect_dir_entry(void *ctx, const char *name, int is_dir) {
+    Value list = *(Value *)ctx;
+    Value entry = mx_new_map();
+    mx_map_set(entry, "name", mx_string(name));
+    mx_map_set(entry, "is_dir", mx_bool(is_dir));
+    mx_list_push(list, entry);
+}
+
+static int bf_list_dir(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    const char *path = ".";
+    if (argc >= 1 && args[0].type == VAL_STRING) path = str_of(args[0]);
+    Value list = mx_new_list();
+    mx_scan_dir(path, collect_dir_entry, &list);
+    *out = list;
+    return MX_OK;
+}
+
+/* make_dir(path) -> bool 创建单层目录 */
+static int bf_make_dir(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "make_dir() expects a path");
+    }
+    *out = mx_bool(mx_make_dir(str_of(args[0])));
+    return MX_OK;
+}
+
+/* file_size(path) -> number 返回字节数，文件不存在返回 -1 */
+static int bf_file_size(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "file_size() expects a path");
+    }
+    FILE *f = fopen(str_of(args[0]), "rb");
+    if (!f) { *out = mx_number(-1); return MX_OK; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fclose(f);
+    *out = mx_number((double)(size < 0 ? -1 : size));
+    return MX_OK;
+}
+
+/* is_dir(path) -> bool */
+static int bf_is_dir(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "is_dir() expects a path");
+    }
+    *out = mx_bool(mx_is_dir(str_of(args[0])));
+    return MX_OK;
+}
+
+/* path_join(a, b, ...) -> string 用 "/" 连接路径片段 */
+static int bf_path_join(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < argc; i++) {
+        if (args[i].type != VAL_STRING) return arg_error(in, 0, "path_join() expects strings");
+        const char *part = str_of(args[i]);
+        size_t pl = strlen(part);
+        if (sb.len > 0) {
+            char last = sb.data[sb.len - 1];
+            if (last != '/' && last != '\\') sb_putc(&sb, '/');
+            while (*part == '/' || *part == '\\') part++;
+        }
+        sb_puts(&sb, part);
+        (void)pl;
+    }
+    *out = mx_string_n(sb.data, sb.len);
+    return MX_OK;
+}
+
+/* args() -> list 返回命令行参数 */
+static int bf_args(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)args; (void)self;
+    Value list = mx_new_list();
+    for (int i = 0; i < in->argc; i++) mx_list_push(list, mx_string(in->argv[i] ? in->argv[i] : ""));
+    *out = list;
+    return MX_OK;
+}
+
+/* ---------------------- 扩展时间 ---------------------- */
+
+/* clock() -> number 进程消耗的 CPU 时间（秒） */
+static int bf_clock(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    *out = mx_number((double)clock() / CLOCKS_PER_SEC);
+    return MX_OK;
+}
+
+/* 把 struct tm 打包成 map */
+static Value tm_to_map(struct tm *tmv) {
+    Value m = mx_new_map();
+    mx_map_set(m, "year", mx_number((double)(tmv->tm_year + 1900)));
+    mx_map_set(m, "month", mx_number((double)(tmv->tm_mon + 1)));
+    mx_map_set(m, "day", mx_number((double)tmv->tm_mday));
+    mx_map_set(m, "hour", mx_number((double)tmv->tm_hour));
+    mx_map_set(m, "minute", mx_number((double)tmv->tm_min));
+    mx_map_set(m, "second", mx_number((double)tmv->tm_sec));
+    mx_map_set(m, "weekday", mx_number((double)tmv->tm_wday));
+    mx_map_set(m, "yearday", mx_number((double)tmv->tm_yday));
+    return m;
+}
+
+/* time_parts([epoch]) -> map 本地时间各字段 */
+static int bf_time_parts(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)self;
+    time_t t;
+    if (argc >= 1 && args[0].type == VAL_NUMBER) t = (time_t)args[0].as.number;
+    else t = time(NULL);
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    *out = tm_to_map(&tmv);
+    return MX_OK;
+}
+
+/* strftime(fmt, [epoch]) -> string 自定义时间格式化 */
+static int bf_strftime(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "strftime() expects a format string");
+    }
+    time_t t;
+    if (argc >= 2 && args[1].type == VAL_NUMBER) t = (time_t)args[1].as.number;
+    else t = time(NULL);
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[512];
+    size_t n = strftime(buf, sizeof(buf), str_of(args[0]), &tmv);
+    *out = mx_string_n(buf, n);
+    return MX_OK;
+}
+
+/* now_ms() -> number 当前 Unix 时间戳（毫秒） */
+static int bf_now_ms(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    double sec = (double)time(NULL);
+#if defined(_WIN32)
+    sec += 0.0; /* Windows 下秒级足够；毫秒精度用 monotonic 场景 */
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    sec = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+    *out = mx_number(sec * 1000.0);
+    return MX_OK;
+}
+
+/* ---------------------- 性能剖析内建 ---------------------- */
+
+/* benchmark(fn, n, [args...]) -> number
+ * 调用 fn n 次，返回总耗时（秒）。用于函数级 micro-benchmark。 */
+static int bf_benchmark(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 2 || args[0].type != VAL_FUNCTION || args[1].type != VAL_NUMBER) {
+        return arg_error(in, 0, "benchmark() expects a function and an iteration count");
+    }
+    Value fn = args[0];
+    int n = (int)args[1].as.number;
+    if (n < 0) n = 0;
+    /* 剩余参数作为每次调用的位置实参 */
+    int extra = argc - 2;
+    Value *call_args = (Value *)mx_calloc((size_t)(extra > 0 ? extra : 1), sizeof(Value));
+    for (int i = 0; i < extra; i++) call_args[i] = args[i + 2];
+
+    double start = mx_monotonic_sec();
+    for (int i = 0; i < n; i++) {
+        Value result;
+        int st = mx_call_value(in, fn, extra, call_args, mx_nil(), &result);
+        if (st != MX_OK) return st;
+    }
+    double elapsed = mx_monotonic_sec() - start;
+    *out = mx_number(elapsed);
+    return MX_OK;
+}
+
+/* profile_report() -> string 返回最近一次 CLI profile 的报告文本 */
+static char *g_profile_report = NULL;
+void mx_profile_set_report(const char *text) {
+    g_profile_report = text ? mx_strdup(text) : NULL;
+}
+
+static int bf_profile_report(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    *out = mx_string(g_profile_report ? g_profile_report : "");
+    return MX_OK;
+}
+
+/* ---------------------- 垃圾回收内建 ---------------------- */
+
+/* gc_stats() -> map 返回 GC 统计快照 */
+static int bf_gc_stats(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    GcStats s = mx_gc_stats();
+    Value m = mx_new_map();
+    mx_map_set(m, "allocations", mx_number((double)s.allocations));
+    mx_map_set(m, "live", mx_number((double)s.live));
+    mx_map_set(m, "collected", mx_number((double)s.collected));
+    mx_map_set(m, "bytes_freed", mx_number((double)s.bytes_freed));
+    mx_map_set(m, "enabled", mx_bool(s.enabled));
+    unsigned long long alloc_calls = 0, malloc_calls = 0;
+    mx_alloc_stats(&alloc_calls, &malloc_calls);
+    mx_map_set(m, "arena_allocs", mx_number((double)alloc_calls));
+    mx_map_set(m, "mallocs", mx_number((double)malloc_calls));
+    *out = m;
+    return MX_OK;
+}
+
+/* gc_collect() -> number 触发一次显式回收结算，返回累计回收数 */
+static int bf_gc_collect(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    *out = mx_number((double)mx_gc_collect());
+    return MX_OK;
+}
+
+/* gc_release(v) -> null 手动释放一个引用（高级用法） */
+static int bf_gc_release(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)self;
+    if (argc < 1) return arg_error(in, 0, "gc_release() expects a value");
+    mx_release(args[0]);
+    *out = mx_nil();
+    return MX_OK;
+}
+
+/* ---------------------- 时间 / 系统内建（基础） ---------------------- */
+
+/* now() -> 当前 Unix 时间戳（秒，浮点） */
+static int bf_now(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+    *out = mx_number((double)time(NULL));
+    return MX_OK;
+}
+
+/* monotonic() -> 单调时钟秒（用于性能测量，不受系统时间调整影响） */
+static int bf_monotonic(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)argc; (void)args; (void)self;
+#if defined(_WIN32)
+    *out = mx_number(mx_monotonic_sec());
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    *out = mx_number((double)ts.tv_sec + (double)ts.tv_nsec / 1e9);
+#endif
+    return MX_OK;
+}
+
+/* sleep(seconds) -> 阻塞若干秒 */
+static int bf_sleep(Interp *in, int argc, Value *args, Value self, Value *out) {
+    if (argc < 1 || args[0].type != VAL_NUMBER) {
+        return arg_error(in, 0, "sleep() expects a number of seconds");
+    }
+    double secs = args[0].as.number;
+    if (secs < 0) secs = 0;
+#if defined(_WIN32)
+    mx_sleep_ms(secs * 1000.0);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)secs;
+    req.tv_nsec = (long)((secs - (double)req.tv_sec) * 1e9);
+    nanosleep(&req, NULL);
+#endif
+    (void)self;
+    *out = mx_nil();
+    return MX_OK;
+}
+
+/* date_str([epoch]) -> "YYYY-MM-DD HH:MM:SS" 本地时间字符串 */
+static int bf_date_str(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    time_t t;
+    if (argc >= 1 && args[0].type == VAL_NUMBER) {
+        t = (time_t)args[0].as.number;
+    } else {
+        t = time(NULL);
+    }
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    *out = mx_string(buf);
+    return MX_OK;
+}
+
+/* file_exists(path) -> bool */
+static int bf_file_exists(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "file_exists() expects a path");
+    }
+    FILE *f = fopen(str_of(args[0]), "rb");
+    if (f) { fclose(f); *out = mx_bool(1); }
+    else   { *out = mx_bool(0); }
+    return MX_OK;
+}
+
+/* remove_file(path) -> bool 删除文件 */
+static int bf_remove_file(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 1 || args[0].type != VAL_STRING) {
+        return arg_error(in, 0, "remove_file() expects a path");
+    }
+    *out = mx_bool(remove(str_of(args[0])) == 0);
+    return MX_OK;
+}
+
+/* exit(code) -> 终止进程 */
+static int bf_exit(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)in; (void)self;
+    int code = 0;
+    if (argc >= 1 && args[0].type == VAL_NUMBER) code = (int)args[0].as.number;
+    mx_runtime_shutdown();
+    exit(code);
+    *out = mx_nil(); /* unreachable */
+    return MX_OK;
+}
+
+/* is_a(instance, Class) -> bool：实例是否为某类（含子类）的实例 */
+static int bf_is_a(Interp *in, int argc, Value *args, Value self, Value *out) {
+    (void)self;
+    if (argc < 2 || args[0].type != VAL_INSTANCE || args[1].type != VAL_CLASS) {
+        return arg_error(in, 0, "is_a() expects an instance and a class");
+    }
+    ClassObj *inst_cls = (ClassObj *)((InstanceObj *)args[0].as.obj)->klass;
+    ClassObj *target   = (ClassObj *)args[1].as.obj;
+    int yes = 0;
+    for (ClassObj *c = inst_cls; c != NULL; c = c->super) {
+        if (c == target) { yes = 1; break; }
+    }
+    *out = mx_bool(yes);
+    return MX_OK;
+}
+
 /* ---------------------- 内建类型方法 ---------------------- */
 
 typedef struct {
@@ -1241,7 +1768,8 @@ typedef struct {
 } Builtin;
 
 static const Builtin BUILTINS[] = {
-    {"print", bf_print}, {"len", bf_len}, {"type_of", bf_type_of},
+    {"print", bf_print}, {"write", bf_write}, {"eprint", bf_eprint},
+    {"len", bf_len}, {"type_of", bf_type_of},
     {"str", bf_str}, {"repr", bf_repr}, {"num", bf_num}, {"int", bf_int},
     {"float", bf_float}, {"bool", bf_bool}, {"input", bf_input},
     {"assert", bf_assert}, {"error", bf_error}, {"range", bf_range},
@@ -1257,6 +1785,19 @@ static const Builtin BUILTINS[] = {
     {"starts_with", bf_starts_with}, {"ends_with", bf_ends_with},
     {"contains", bf_contains}, {"index_of", bf_index_of},
     {"read_file", bf_read_file}, {"write_file", bf_write_file},
+    {"file_exists", bf_file_exists}, {"remove_file", bf_remove_file},
+    {"append_file", bf_append_file}, {"read_lines", bf_read_lines},
+    {"write_lines", bf_write_lines}, {"list_dir", bf_list_dir},
+    {"make_dir", bf_make_dir}, {"file_size", bf_file_size},
+    {"is_dir", bf_is_dir}, {"path_join", bf_path_join}, {"args", bf_args},
+    {"now", bf_now}, {"now_ms", bf_now_ms}, {"monotonic", bf_monotonic},
+    {"sleep", bf_sleep}, {"date_str", bf_date_str},
+    {"clock", bf_clock}, {"time_parts", bf_time_parts}, {"strftime", bf_strftime},
+    {"exit", bf_exit},
+    {"is_a", bf_is_a},
+    {"gc_stats", bf_gc_stats}, {"gc_collect", bf_gc_collect},
+    {"gc_release", bf_gc_release},
+    {"benchmark", bf_benchmark}, {"profile_report", bf_profile_report},
     {NULL, NULL}
 };
 
@@ -1264,12 +1805,14 @@ void mx_install_builtins(Interp *in) {
     for (int i = 0; BUILTINS[i].name; i++) {
         FunctionObj *fn = (FunctionObj *)mx_calloc(1, sizeof(FunctionObj));
         fn->type = OBJ_FUNCTION;
+        fn->ref_count = 1;
         fn->name = mx_strdup(BUILTINS[i].name);
         fn->is_native = 1;
         fn->native = BUILTINS[i].fn;
         Value value;
         value.type = VAL_FUNCTION;
         value.as.obj = (Obj *)fn;
+        mx_gc_track(value);
         env_define(in->globals, BUILTINS[i].name, value);
     }
     env_define(in->globals, "pi", mx_number(3.14159265358979323846));

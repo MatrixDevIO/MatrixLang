@@ -44,6 +44,8 @@ static ScopeEntry *env_find_local(Env *env, const char *name) {
 void env_define(Env *env, const char *name, Value value) {
     ScopeEntry *e = env_find_local(env, name);
     if (e) {
+        /* 绑定被覆盖：旧值失去该引用（细粒度 GC） */
+        mx_release_if_distinct(e->value, value);
         e->value = value;
         return;
     }
@@ -81,6 +83,8 @@ int env_set(Env *env, const char *name, Value value) {
         ScopeEntry *e = env_find_local(scope, name);
         if (e) {
             if (e->is_const) return -1;
+            /* 赋值覆盖：旧值失去该引用（细粒度 GC） */
+            mx_release_if_distinct(e->value, value);
             e->value = value;
             return 1;
         }
@@ -156,6 +160,8 @@ static int exec_stmt(Interp *in, Stmt *s, Env *env, Value *out);
 static int exec_block(Interp *in, Stmt *block, Env *env, Value *out);
 static int match_pattern(Interp *in, Pattern *pat, Value value, Env *env, int *matched);
 static int call_with_args(Interp *in, Value fn, Arg **args, int argc, Env *env, Value self, Value *out);
+static int instance_field_index(ClassObj *cls, const char *name);
+static int class_name_in_chain(ClassObj *cls, const char *name);
 
 /* ---------------------- 二元运算 ---------------------- */
 
@@ -451,25 +457,17 @@ static int match_pattern(Interp *in, Pattern *pat, Value value, Env *env, int *m
         case PAT_CLASS: {
             if (value.type != VAL_INSTANCE) return MX_OK;
             InstanceObj *inst = (InstanceObj *)value.as.obj;
-            if (strcmp(inst->klass->name, pat->name) != 0) return MX_OK;
+            /* 多态：子类实例可匹配父类模式 */
+            if (!class_name_in_chain(inst->klass, pat->name)) return MX_OK;
             if (pat->has_fields) {
                 for (int i = 0; i < pat->field_count; i++) {
                     Pattern *field_pat = pat->fields[i];
                     if (field_pat->type != PAT_IDENT) continue;
-                    Value field_value = mx_nil();
-                    int found = 0;
-                    /* 类模式按「字段名」绑定 */
-                    for (int k = 0; k < inst->count; k++) {
-                        FieldDef *fd = inst->klass->fields[k];
-                        if (strcmp(fd->name, field_pat->name) == 0) {
-                            field_value = inst->fields[k];
-                            found = 1;
-                            break;
-                        }
-                    }
-                    if (!found) return MX_OK;
+                    /* 沿继承链按字段名定位（支持父类字段） */
+                    int idx = instance_field_index(inst->klass, field_pat->name);
+                    if (idx < 0) return MX_OK;
                     int m = 0;
-                    int st = match_pattern(in, field_pat, field_value, env, &m);
+                    int st = match_pattern(in, field_pat, inst->fields[idx], env, &m);
                     if (st != MX_OK) return st;
                     if (!m) return MX_OK;
                 }
@@ -483,21 +481,101 @@ static int match_pattern(Interp *in, Pattern *pat, Value value, Env *env, int *m
 
 /* ---------------------- 成员与下标 ---------------------- */
 
+/* 沿父链累计字段总数（父类字段排在前面，子类排在后面） */
+static int class_total_field_count(ClassObj *cls) {
+    int total = 0;
+    for (ClassObj *c = cls; c != NULL; c = c->super) total += c->field_count;
+    return total;
+}
+
 static int instance_field_index(ClassObj *cls, const char *name) {
-    for (int i = 0; i < cls->field_count; i++) {
-        if (strcmp(cls->fields[i]->name, name) == 0) return i;
+    /* 先查父类链，累计偏移；父类字段排在子类字段前面 */
+    int offset = 0;
+    /* 收集从最远祖先到当前类的顺序（父先子后） */
+    /* 简化：从当前类沿 super 向上递归，offset 反向累加。
+     * 这里采用「先算祖先偏移」：递归版更直观。 */
+    for (ClassObj *c = cls; c != NULL; c = c->super) {
+        /* c 这一层字段在全局数组中的起始 = 它所有祖先字段总数 */
+        int ancestor_offset = 0;
+        for (ClassObj *a = cls; a != c; a = a->super) {
+            /* 从 cls 到 c 之间经过的层都比 c 更靠近子类，
+             * 实际全局顺序应为 祖先...->父->子，因此 c 的偏移 = (其祖先总数) */
+            (void)a;
+        }
+        /* 计算 c 的祖先总数（不含 c 自身，从 c->super 向上） */
+        int base = 0;
+        for (ClassObj *p = c->super; p != NULL; p = p->super) base += p->field_count;
+        for (int i = 0; i < c->field_count; i++) {
+            if (strcmp(c->fields[i]->name, name) == 0) return base + i;
+        }
+        (void)offset;
     }
     return -1;
 }
 
 static FunctionObj *class_find_method(ClassObj *cls, const char *name) {
-    for (int i = 0; i < cls->method_count; i++) {
-        if (cls->methods[i] && strcmp(cls->methods[i]->name, name) == 0) return cls->methods[i];
+    for (ClassObj *c = cls; c != NULL; c = c->super) {
+        for (int i = 0; i < c->method_count; i++) {
+            if (c->methods[i] && strcmp(c->methods[i]->name, name) == 0) return c->methods[i];
+        }
     }
     return NULL;
 }
 
+/* 判断实例的类（或其祖先）是否名为 name，用于多态类模式匹配 */
+static int class_name_in_chain(ClassObj *cls, const char *name) {
+    for (ClassObj *c = cls; c != NULL; c = c->super) {
+        if (strcmp(c->name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+/* "super" 内部隐藏绑定的键名（含 \1，源码无法直接输入） */
+#define MX_HIDDEN_SUPER "\1super"
+
+/* 解析当前方法上下文的 super：返回 this 实例与"起始查找父类"。
+ * super 相对于定义方法的类（fn->owner）而非实例的运行时类，
+ * 因此子类继承来的方法里 super 仍指向定义类的父类（正确的虚分派语义）。 */
+static int eval_super(Interp *in, Env *env, int line, Value *selfOut, ClassObj **superOut) {
+    Value self;
+    if (!env_get(env, "this", &self) || self.type != VAL_INSTANCE) {
+        mx_error_set(in, MX_ERR_RUNTIME, line,
+                     "\"super\" is only available inside methods");
+        return MX_ERR_RUNTIME;
+    }
+    ClassObj *owner = NULL;
+    Value sv;
+    if (env_get(env, MX_HIDDEN_SUPER, &sv) && sv.type == VAL_CLASS) {
+        owner = (ClassObj *)sv.as.obj;
+    }
+    if (!owner) owner = ((InstanceObj *)self.as.obj)->klass;
+    *selfOut = self;
+    *superOut = owner->super;
+    if (!*superOut) {
+        mx_error_set(in, MX_ERR_RUNTIME, line,
+                     "Class %s has no super class", owner->name);
+        return MX_ERR_RUNTIME;
+    }
+    return MX_OK;
+}
+
 static int eval_member(Interp *in, Expr *e, Env *env, Value *out) {
+    /* super.field：从父类链查找字段 */
+    if (e->object->type == EXPR_SUPER) {
+        Value self;
+        ClassObj *super = NULL;
+        int st = eval_super(in, env, e->line, &self, &super);
+        if (st != MX_OK) return st;
+        InstanceObj *inst = (InstanceObj *)self.as.obj;
+        int idx = instance_field_index(super, e->name);
+        if (idx >= 0) {
+            *out = inst->fields[idx];
+            return MX_OK;
+        }
+        mx_error_set(in, MX_ERR_RUNTIME, e->line,
+                     "Super class %s has no field \"%s\"", super->name, e->name);
+        return MX_ERR_RUNTIME;
+    }
     Value obj;
     int st = eval_expr(in, e->object, env, &obj);
     if (st != MX_OK) return st;
@@ -645,29 +723,38 @@ static int eval_args(Interp *in, Arg **args, int argc, Env *env, Value **out_val
 }
 
 static int instantiate_class(Interp *in, ClassObj *cls, Arg **args, int argc, Env *env, Value *out) {
+    int total = class_total_field_count(cls);
     InstanceObj *inst = (InstanceObj *)mx_calloc(1, sizeof(InstanceObj));
     inst->type = OBJ_INSTANCE;
     inst->klass = cls;
-    inst->count = cls->field_count;
-    inst->fields = (Value *)mx_calloc((size_t)(cls->field_count > 0 ? cls->field_count : 1), sizeof(Value));
-    for (int i = 0; i < cls->field_count; i++) {
-        inst->fields[i] = mx_nil();
-        FieldDef *fd = cls->fields[i];
-        if (fd->init) {
-            int st = eval_expr(in, fd->init, cls->env, &inst->fields[i]);
-            if (st != MX_OK) return st;
-        }
-        if (fd->type_ann && !mx_check_type(fd->type_ann, inst->fields[i])) {
-            mx_error_set(in, MX_ERR_RUNTIME, 0,
-                         "Field %s.%s expects %s but got %s", cls->name, fd->name,
-                         fd->type_ann, mx_type_name(inst->fields[i]));
-            return MX_ERR_RUNTIME;
+    inst->count = total;
+    inst->fields = (Value *)mx_calloc((size_t)(total > 0 ? total : 1), sizeof(Value));
+    /* 沿父链初始化字段，父类在前、子类在后，与 instance_field_index 的布局一致 */
+    for (ClassObj *c = cls; c != NULL; c = c->super) {
+        int base = 0;
+        for (ClassObj *p = c->super; p != NULL; p = p->super) base += p->field_count;
+        for (int i = 0; i < c->field_count; i++) {
+            int slot = base + i;
+            inst->fields[slot] = mx_nil();
+            FieldDef *fd = c->fields[i];
+            if (fd->init) {
+                int st = eval_expr(in, fd->init, c->env, &inst->fields[slot]);
+                if (st != MX_OK) return st;
+            }
+            if (fd->type_ann && !mx_check_type(fd->type_ann, inst->fields[slot])) {
+                mx_error_set(in, MX_ERR_RUNTIME, 0,
+                             "Field %s.%s expects %s but got %s", c->name, fd->name,
+                             fd->type_ann, mx_type_name(inst->fields[slot]));
+                return MX_ERR_RUNTIME;
+            }
         }
     }
 
+    inst->ref_count = 1;
     Value instance_value;
     instance_value.type = VAL_INSTANCE;
     instance_value.as.obj = (Obj *)inst;
+    mx_gc_track(instance_value);
 
     FunctionObj *init = class_find_method(cls, "init");
     if (init) {
@@ -687,6 +774,13 @@ static int call_user_function(Interp *in, FunctionObj *fn, Arg **args, int argc,
                               Value self, Value *out) {
     Env *scope = env_new(fn->closure);
     if (self.type != VAL_NIL) env_define(scope, "this", self);
+    /* 方法的 super 相对于定义它的类：把 owner 藏在作用域里供 super 解析 */
+    if (fn->owner) {
+        Value owner_val;
+        owner_val.type = VAL_CLASS;
+        owner_val.as.obj = (Obj *)fn->owner;
+        env_define(scope, MX_HIDDEN_SUPER, owner_val);
+    }
 
     int positional = 0;
     for (int i = 0; i < argc; i++) {
@@ -837,6 +931,24 @@ static int resolve_callee(Interp *in, Expr *node, Env *env, Callee *out) {
         return MX_OK;
     }
     if (node->type == EXPR_MEMBER) {
+        /* super.method(...) —— 从父类开始查找，self 保持为当前实例 */
+        if (node->object->type == EXPR_SUPER) {
+            Value self;
+            ClassObj *super = NULL;
+            int st = eval_super(in, env, node->line, &self, &super);
+            if (st != MX_OK) return st;
+            FunctionObj *method = class_find_method(super, node->name);
+            if (!method) {
+                mx_error_set(in, MX_ERR_RUNTIME, node->line,
+                             "Super class %s has no method \"%s\"", super->name, node->name);
+                return MX_ERR_RUNTIME;
+            }
+            out->kind = 1;
+            out->fn.type = VAL_FUNCTION;
+            out->fn.as.obj = (Obj *)method;
+            out->self = self;
+            return MX_OK;
+        }
         Value obj;
         int st = eval_expr(in, node->object, env, &obj);
         if (st != MX_OK) return st;
@@ -983,6 +1095,7 @@ static int assign_to(Interp *in, Expr *target, Value value, Env *env, int line) 
                                  target->name);
                     return MX_ERR_RUNTIME;
                 }
+                mx_release_if_distinct(inst->fields[idx], value);  /* 旧字段值失去引用 */
                 inst->fields[idx] = value;
                 return MX_OK;
             }
@@ -1142,6 +1255,10 @@ static int eval_expr(Interp *in, Expr *e, Env *env, Value *out) {
             *out = value;
             return MX_OK;
         }
+        case EXPR_SUPER:
+            mx_error_set(in, MX_ERR_RUNTIME, e->line,
+                         "\"super\" must be followed by \".\" (e.g. super.method())");
+            return MX_ERR_RUNTIME;
         case EXPR_IDENT: {
             Value value;
             if (!env_get(env, e->string, &value)) {
@@ -1289,8 +1406,10 @@ static int eval_expr(Interp *in, Expr *e, Env *env, Value *out) {
             fn->is_block = e->is_block;
             fn->closure = env;
             fn->ret_type = e->ret_type;
+            fn->ref_count = 1;
             out->type = VAL_FUNCTION;
             out->as.obj = (Obj *)fn;
+            mx_gc_track(*out);
             return MX_OK;
         }
     }
@@ -1329,9 +1448,11 @@ static int exec_stmt(Interp *in, Stmt *s, Env *env, Value *out) {
             fn->is_block = 1;
             fn->closure = env;
             fn->ret_type = s->ret_type;
+            fn->ref_count = 1;
             Value value;
             value.type = VAL_FUNCTION;
             value.as.obj = (Obj *)fn;
+            mx_gc_track(value);
             env_define(env, s->name, value);
             *out = mx_nil();
             return MX_OK;
@@ -1357,11 +1478,30 @@ static int exec_stmt(Interp *in, Stmt *s, Env *env, Value *out) {
                 fn->is_block = 1;
                 fn->closure = env;
                 fn->ret_type = def->ret_type;
+                fn->owner = cls;
+                fn->ref_count = 1;
+                Value mv;
+                mv.type = VAL_FUNCTION;
+                mv.as.obj = (Obj *)fn;
+                mx_gc_track(mv);
                 cls->methods[i] = fn;
             }
+            /* 解析父类（class A extends B） */
+            if (s->super_name) {
+                Value super_val;
+                if (env_get(env, s->super_name, &super_val) != 1 ||
+                    super_val.type != VAL_CLASS) {
+                    mx_error_set(in, MX_ERR_PARSE, s->line,
+                                 "Unknown base class \"%s\"", s->super_name);
+                    return MX_ERR_PARSE;
+                }
+                cls->super = (ClassObj *)super_val.as.obj;
+            }
+            cls->ref_count = 1;
             Value value;
             value.type = VAL_CLASS;
             value.as.obj = (Obj *)cls;
+            mx_gc_track(value);
             env_define(env, s->name, value);
             *out = mx_nil();
             return MX_OK;

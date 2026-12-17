@@ -150,6 +150,47 @@ int main(int argc, char **argv) {
                 "class P { let x = 42; } let p = P(); p.x", "42");
     eval_error(in, "unknown field", "class P { let x = 1; } let p = P(); p.y", "no field");
 
+    printf("\n[inheritance & polymorphism]\n");
+    eval_equals(in, "inherit field",
+                "class A { let x = 1; } class B extends A { let y = 2; } "
+                "let b = B(); str(b.x) + str(b.y)", "12");
+    eval_equals(in, "inherit method",
+                "class A { fn who() { return \"A\"; } } class B extends A {} "
+                "B().who()", "A");
+    eval_equals(in, "method override",
+                "class A { fn who() { return \"A\"; } } "
+                "class B extends A { fn who() { return \"B\"; } } B().who()", "B");
+    eval_equals(in, "super method call",
+                "class A { fn who() { return \"A\"; } } "
+                "class B extends A { fn who() { return super.who() + \"B\"; } } B().who()", "AB");
+    eval_equals(in, "super field access",
+                "class A { let x = 5; } "
+                "class B extends A { fn read() { return super.x; } } B().read()", "5");
+    eval_equals(in, "virtual dispatch via base variable",
+                "class A { fn who() { return \"A\"; } } "
+                "class B extends A { fn who() { return \"B\"; } } "
+                "let a = B(); a.who()", "B");
+    eval_equals(in, "inherited init via super",
+                "class A { let x = 0; fn init(x) { this.x = x; } } "
+                "class B extends A { let y = 0; fn init(x, y) { super.init(x); this.y = y; } } "
+                "let b = B(3, 4); str(b.x) + str(b.y)", "34");
+    eval_equals(in, "is_a subclass",
+                "class A {} class B extends A {} is_a(B(), A)", "true");
+    eval_equals(in, "is_a self",
+                "class A {} is_a(A(), A)", "true");
+    eval_equals(in, "is_a unrelated",
+                "class A {} class B {} is_a(B(), A)", "false");
+    eval_equals(in, "polymorphic class pattern",
+                "class A { let x = 1; } class B extends A {} "
+                "match B() { A(x) => str(x), _ => \"?\" }", "1");
+    eval_equals(in, "pattern binds inherited field",
+                "class A { let x = 5; } class B extends A { let y = 2; } "
+                "match B() { B(x) => str(x), _ => \"?\" }", "5");
+    eval_error(in, "super without parent",
+               "class A { fn f() { return super.f(); } } A().f()", "no super class");
+    eval_error(in, "super outside method",
+               "super.who()", "only available inside methods");
+
     printf("\n[match]\n");
     eval_equals(in, "match literal", "match 2 { 1 => \"one\", 2 => \"two\", _ => \"other\" }", "two");
     eval_equals(in, "match alternatives", "match 5 { 1 | 2 | 5 => \"hit\", _ => \"miss\" }", "hit");
@@ -210,6 +251,55 @@ int main(int argc, char **argv) {
     eval_equals(in, "list join", "[\"a\", \"b\"].join(\"-\")", "a-b");
     eval_equals(in, "assert passes", "assert(1 == 1); \"ok\"", "ok");
     eval_error(in, "assert fails", "assert(1 == 2);", "Assertion failed");
+
+    printf("\n[extended stdlib: io/file/time]\n");
+    eval_equals(in, "write returns null", "write(\"x\"); \"ok\"", "ok");
+    eval_equals(in, "path_join", "path_join(\"a\", \"b\", \"c.txt\")", "a/b/c.txt");
+    eval_equals(in, "clock non-negative", "clock() >= 0", "true");
+    eval_equals(in, "now_ms positive", "now_ms() > 0", "true");
+    eval_equals(in, "strftime epoch", "strftime(\"%Y\", 0)", "1970");
+    eval_equals(in, "time_parts year", "time_parts(0).year", "1970");
+    eval_equals(in, "time_parts fields", "time_parts(0).month", "1");
+    eval_equals(in, "make_dir and is_dir",
+                "make_dir(\"/tmp/mx_testdir\"); is_dir(\"/tmp/mx_testdir\")", "true");
+    eval_equals(in, "file_size missing", "file_size(\"/tmp/no_such_file_xyz\")", "-1");
+    eval_equals(in, "read_lines",
+                "write_lines(\"/tmp/mx_lines.txt\", [\"a\", \"b\"]); "
+                "read_lines(\"/tmp/mx_lines.txt\").join(\",\")", "a,b");
+    eval_equals(in, "append_file",
+                "write_file(\"/tmp/mx_append.txt\", \"a\"); "
+                "append_file(\"/tmp/mx_append.txt\", \"b\"); "
+                "read_file(\"/tmp/mx_append.txt\")", "ab");
+    eval_equals(in, "list_dir type", "type_of(list_dir(\"/tmp\"))", "list");
+
+    printf("\n[garbage collection]\n");
+    eval_equals(in, "gc_stats initial", "let s = gc_stats(); s.allocations > 0", "true");
+    eval_equals(in, "gc_stats fields", "let s = gc_stats(); s.enabled", "true");
+    eval_equals(in, "gc_collect returns cumulative",
+                "gc_collect() >= 0", "true");
+    eval_equals(in, "gc releases collected objects",
+                "let c0 = gc_stats().collected; "
+                "let i = 0; "
+                "while (i < 50) { let tmp = [i, i+1]; tmp = null; i = i + 1; } "
+                "gc_stats().collected > c0", "true");
+    eval_equals(in, "gc cascade frees inner refs",
+                "let f0 = gc_stats().bytes_freed; "
+                "let x = [1, 2, 3]; x = null; "
+                "gc_stats().bytes_freed > f0", "true");
+    eval_equals(in, "gc_release manual",
+                "let c0 = gc_stats().collected; let x = [1]; gc_release(x); "
+                "gc_stats().collected > c0", "true");
+    eval_error(in, "gc_release needs arg", "gc_release();", "expects a value");
+
+    printf("\n[profiling]\n");
+    eval_equals(in, "benchmark returns elapsed",
+                "fn zero() { return 0; } benchmark(zero, 10) >= 0", "true");
+    eval_equals(in, "benchmark with args",
+                "fn inc(x) { return x + 1; } benchmark(inc, 5, 1) >= 0", "true");
+    eval_error(in, "benchmark needs fn and count",
+               "benchmark(1, 2);", "expects a function");
+    eval_equals(in, "gc_stats arena fields", "gc_stats().arena_allocs > 0", "true");
+    eval_equals(in, "profile_report default empty", "profile_report()", "");
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     mx_interp_free(in);

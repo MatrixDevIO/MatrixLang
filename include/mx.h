@@ -16,6 +16,7 @@ typedef struct Pattern Pattern;
 typedef struct Env Env;
 typedef struct Interp Interp;
 typedef struct ModuleEntry ModuleEntry;
+typedef struct ClassObj ClassObj;   /* 类自引用（super 指针）需要 */
 
 /* ---------------------- 状态码 ---------------------- */
 typedef enum {
@@ -51,16 +52,21 @@ typedef enum {
     OBJ_FUNCTION, OBJ_CLASS, OBJ_INSTANCE
 } ObjType;
 
-struct Obj { ObjType type; };
+/* Obj 仅作类型标签，具体字段在各对象结构体中定义 */
+typedef struct Obj {
+    ObjType type;
+} Obj;
 
 typedef struct {
     ObjType type;
+    int ref_count;        /* 引用计数（渐进式 GC） */
     size_t length;
     char *chars;
 } StringObj;
 
 typedef struct {
     ObjType type;
+    int ref_count;
     int count;
     int capacity;
     Value *items;
@@ -70,6 +76,7 @@ typedef struct { char *key; Value value; } MapEntry;
 
 typedef struct {
     ObjType type;
+    int ref_count;
     int count;
     int capacity;
     MapEntry *entries;
@@ -77,6 +84,7 @@ typedef struct {
 
 typedef struct {
     ObjType type;
+    int ref_count;
     int rows;
     int cols;
     double *data;
@@ -87,6 +95,7 @@ typedef int (*NativeFn)(Interp *interp, int argc, Value *args, Value self, Value
 
 typedef struct {
     ObjType type;
+    int ref_count;
     char *name;
     int is_native;
     NativeFn native;
@@ -97,6 +106,7 @@ typedef struct {
     int is_block;
     Env *closure;
     char *ret_type;
+    ClassObj *owner;     /* 方法所属类（super 解析用），自由函数为 NULL */
 } FunctionObj;
 
 typedef struct { char *name; Expr *init; char *type_ann; } FieldDef;
@@ -109,18 +119,21 @@ typedef struct {
     char *ret_type;
 } MethodDef;
 
-typedef struct {
+struct ClassObj {
     ObjType type;
+    int ref_count;
     char *name;
     FieldDef **fields;
     int field_count;
     FunctionObj **methods;
     int method_count;
     Env *env;
-} ClassObj;
+    ClassObj *super;   /* 父类（class A extends B），无继承时为 NULL */
+};
 
 typedef struct {
     ObjType type;
+    int ref_count;
     ClassObj *klass;
     int count;
     Value *fields;
@@ -143,6 +156,8 @@ void *mx_calloc(size_t count, size_t size);
 char *mx_strdup(const char *s);
 char *mx_strndup(const char *s, size_t n);
 void mx_runtime_shutdown(void);
+/* 分配器统计：mx_alloc 调用次数与底层 malloc 次数 */
+void mx_alloc_stats(unsigned long long *calls, unsigned long long *mallocs);
 
 /* ---------------------- 字符串缓冲 ---------------------- */
 void sb_init(StrBuf *sb);
@@ -167,6 +182,30 @@ int mx_truthy(Value v);
 int mx_equals(Value a, Value b);
 void mx_to_string(Value v, StrBuf *sb); /* 显示形式 */
 void mx_repr(Value v, StrBuf *sb);     /* 字符串带引号 */
+
+/* ---- 引用计数（渐进式 GC 骨架）----
+ * mx_retain(v)  ：对象引用计数 +1（仅对堆对象有效）
+ * mx_release(v) ：引用计数 -1，归 0 时递归释放对象及其内部引用
+ * 注意：当前解释器仍以 arena 回收为主路径，这两个原语已可用但未在所有
+ *       绑定点配对；用于后续逐点接入，避免一次性大改破坏现有行为。 */
+void mx_retain(Value v);
+void mx_release(Value v);
+/* 若 old 与 new 不是同一堆对象，则释放 old（绑定覆盖的安全释放） */
+void mx_release_if_distinct(Value old, Value newer);
+
+/* ---- 细粒度 GC：对象追踪、统计与显式回收 ---- */
+typedef struct {
+    long allocations;   /* 已分配的堆对象总数 */
+    long live;          /* 当前存活（release 未归零）的对象数 */
+    long collected;     /* 已被回收（归零并释放内部引用）的对象数 */
+    long bytes_freed;   /* 递归释放的内部 Value 槽位数 */
+    int  enabled;       /* 自动回收是否启用 */
+} GcStats;
+
+void mx_gc_track(Value v);      /* 注册一个堆对象到 GC 追踪表 */
+GcStats mx_gc_stats(void);      /* 获取 GC 统计快照 */
+int mx_gc_collect(void);        /* 回收所有 ref_count<=0 的对象，返回回收数 */
+void mx_gc_set_enabled(int on); /* 开关自动回收（当前仅影响统计标志） */
 
 /* 列表 */
 void mx_list_push(Value list, Value item);
@@ -221,7 +260,7 @@ typedef enum {
     EXPR_NIL, EXPR_BOOL, EXPR_NUMBER, EXPR_STRING, EXPR_TEMPLATE, EXPR_IDENT,
     EXPR_LIST, EXPR_MAP, EXPR_UNARY, EXPR_BINARY, EXPR_LOGICAL, EXPR_NULLISH,
     EXPR_PIPE, EXPR_ASSIGN, EXPR_CALL, EXPR_MEMBER, EXPR_INDEX, EXPR_LAMBDA,
-    EXPR_MATCH, EXPR_NEW, EXPR_THIS, EXPR_GROUP
+    EXPR_MATCH, EXPR_NEW, EXPR_THIS, EXPR_SUPER, EXPR_GROUP
 } ExprType;
 
 struct Param {
@@ -343,6 +382,7 @@ struct Stmt {
     Stmt *finalizer;
     char *source;
     char *alias;
+    char *super_name;   /* STMT_CLASS：父类名（extends B），无则 NULL */
 };
 
 typedef struct { Stmt **body; int count; } Program;
@@ -384,7 +424,23 @@ struct Interp {
     FILE *out;
     FILE *in;
     int call_depth;
+    /* 命令行参数（供 args() 内建使用；argv[0] 为程序名） */
+    char **argv;
+    int argc;
 };
+
+/* 目录扫描回调：name 为条目名，is_dir 非 0 表示目录 */
+typedef void (*MxDirEntryFn)(void *ctx, const char *name, int is_dir);
+
+/* 平台相关目录/文件系统操作（Windows 实现见 syswin.c，POSIX 见 builtins.c） */
+/* 获取当前进程的真实可执行文件路径（写入 out，成功返回 1，失败返回 0）。
+ * 供 mx compile 推导核心源码目录使用，不依赖 argv[0] 是否带路径。 */
+int mx_exe_path(char *out, size_t out_size);
+void mx_scan_dir(const char *path, MxDirEntryFn fn, void *ctx);
+/* 返回 1 表示创建成功或已存在，0 表示失败 */
+int mx_make_dir(const char *path);
+/* 返回非 0 表示路径是目录 */
+int mx_is_dir(const char *path);
 
 Interp *mx_interp_new(void);
 void mx_interp_free(Interp *interp);
@@ -406,6 +462,9 @@ int mx_builtin_method(Interp *interp, Value target, const char *name, int argc,
 /* ---------------------- 模块 ---------------------- */
 Value mx_load_module(Interp *interp, const char *source, const char *from_file);
 void mx_modules_free(Interp *interp);
+
+/* ---------------------- 性能剖析 ---------------------- */
+void mx_profile_set_report(const char *text); /* 设置 profile_report() 返回的文本 */
 
 /* ---------------------- CLI / REPL ---------------------- */
 int mx_cli_main(int argc, char **argv);

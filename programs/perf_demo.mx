@@ -1,0 +1,31 @@
+// perf_demo.mx —— 性能剖析与优化示例
+//
+// 用 benchmark() 做函数级 micro-benchmark，用 profile_report() 读取
+// `mx profile` 命令生成的分阶段报告（普通 run 下为空）。
+
+fn fib(n) {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn sum_range(n) {
+    let s = 0;
+    let i = 0;
+    while (i < n) { s = s + i; i = i + 1; }
+    return s;
+}
+
+print("fib(18) x20:", benchmark(fib, 20, 18), "s");
+print("sum_range(500) x200:", benchmark(sum_range, 200, 500), "s");
+
+// 用 monotonic() 手动计时
+let t0 = monotonic();
+let acc = 0;
+for i in range(1, 500) { acc = acc + i; }
+let t1 = monotonic();
+print("loop result:", acc, "elapsed:", t1 - t0, "s");
+
+// 分配器统计（优化后的分块 arena）
+let gc = gc_stats();
+print("arena allocs:", gc.arena_allocs, "mallocs:", gc.mallocs);
+print("allocs per malloc:", gc.arena_allocs / gc.mallocs);

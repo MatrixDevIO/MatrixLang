@@ -1,6 +1,6 @@
 {
   "name": "matrixlang",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MatrixLang - a multi-paradigm (scripting + functional) programming language",
   "type": "module",
   "bin": {

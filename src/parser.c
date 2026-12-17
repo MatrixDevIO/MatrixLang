@@ -276,6 +276,18 @@ static int parse_class_decl(Parser *p, Stmt **out) {
     Stmt *stmt = new_stmt(STMT_CLASS, kw->line);
     stmt->name = name;
 
+    /* 可选：class A extends B */
+    {
+        Token *tok = tok_at(p);
+        if ((tok->type == TOKEN_KEYWORD || tok->type == TOKEN_IDENT) &&
+            strcmp(tok->text, "extends") == 0) {
+            advance(p);
+            char *super = expect_ident(p);
+            if (!super) return MX_ERR_PARSE;
+            stmt->super_name = super;
+        }
+    }
+
     int st = expect_op(p, "{");
     if (st != MX_OK) return st;
     Vec fields = {0};
@@ -857,6 +869,11 @@ static int parse_primary(Parser *p, Expr **out) {
             if (strcmp(tok->text, "this") == 0) {
                 advance(p);
                 *out = new_expr(EXPR_THIS, tok->line);
+                return MX_OK;
+            }
+            if (strcmp(tok->text, "super") == 0) {
+                advance(p);
+                *out = new_expr(EXPR_SUPER, tok->line);
                 return MX_OK;
             }
             if (strcmp(tok->text, "new") == 0) {

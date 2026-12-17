@@ -1,0 +1,35 @@
+// io.mx —— 高层文件/路径工具（基于内建 IO）
+
+fn exists(path) { return file_exists(path); }
+
+// 读文件，失败时返回默认值而非报错
+fn read_or(path, fallback = "") {
+    if (!file_exists(path)) { return fallback; }
+    return read_file(path);
+}
+
+// 写文件并确认成功
+fn write(path, content) {
+    write_file(path, content);
+    return file_exists(path);
+}
+
+// 递归创建目录（逐级建立）
+fn mkdir_all(path) {
+    let parts = path.split("/");
+    let current = "";
+    for p in parts {
+        if (p == "") { continue; }
+        current = path_join(current, p);
+        make_dir(current);
+    }
+    return is_dir(path);
+}
+
+// 路径的扩展名（不含点），无扩展名返回 ""
+fn extname(path) {
+    let base = path.split("/")[-1];
+    let parts = base.split(".");
+    if (len(parts) < 2) { return ""; }
+    return parts[-1];
+}

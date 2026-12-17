@@ -1,0 +1,25 @@
+// time.mx —— 高层时间工具（基于内建 now / time_parts / strftime）
+
+// 返回当前本地时间的格式化字符串，默认 "YYYY-MM-DD HH:MM:SS"
+fn format(fmt = "%Y-%m-%d %H:%M:%S", epoch = null) {
+    if (epoch == null) { return strftime(fmt); }
+    return strftime(fmt, epoch);
+}
+
+// 返回当前时间各字段组成的 map
+fn now_parts() { return time_parts(); }
+
+// 秒级计时器：返回一个函数，调用得到自创建以来经过的秒数
+fn timer() {
+    let start = monotonic();
+    return | | monotonic() - start;
+}
+
+// 将两个 Unix 时间戳的差值格式化为 "Xh Ym Zs"
+fn duration(seconds) {
+    let s = int(seconds);
+    let h = int(s / 3600);
+    let m = int((s % 3600) / 60);
+    let sec = s % 60;
+    return str(h) + "h " + str(m) + "m " + str(sec) + "s";
+}

@@ -1,0 +1,32 @@
+// stdlib_io_time_demo.mx —— 扩充标准库（IO / 文件 / 时间）示例
+
+import "lib/time.mx" as time;
+import "lib/io.mx" as io;
+
+// ---- 时间 ----
+print("now:", time.format());
+print("custom:", time.format("%Y/%m/%d"));
+print("epoch year:", time.now_parts().year);
+print("duration:", time.duration(3661));  // 1h 1m 1s
+
+let t = time.timer();
+let i = 0;
+while (i < 1000) { i = i + 1; }
+print("elapsed >= 0:", t() >= 0);
+
+// ---- 文件 ----
+let path = "/tmp/mx_stdlib_demo.txt";
+io.write(path, "line one\nline two\n");
+print("exists:", io.exists(path));
+print("extname:", io.extname("archive.tar.gz"));  // gz
+print("size:", file_size(path));
+let lines = read_lines(path);
+print("lines:", lines.join(" | "));
+
+// ---- 目录 ----
+print("lib dir:", is_dir("lib"));
+print("lib entries:", len(list_dir("lib")));
+
+// ---- 命令行参数 ----
+let a = args();
+print("argv count:", len(a));

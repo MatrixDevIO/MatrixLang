@@ -22,7 +22,7 @@ static const char *KEYWORDS[] = {
     "let", "const", "fn", "return", "if", "else", "while", "for", "in",
     "break", "continue", "class", "match", "try", "catch", "finally",
     "throw", "import", "and", "or", "not", "true", "false", "null",
-    "this", "new", NULL
+    "this", "new", "super", "extends", NULL
 };
 
 static const char *OPERATORS[] = {

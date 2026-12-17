@@ -1,0 +1,49 @@
+// inheritance_demo.mx —— 类继承与多态示例
+
+class Shape {
+    let name = "shape";
+    fn init(name) { this.name = name; }
+    fn area() { return 0; }
+    fn describe() {
+        return this.name + " area=" + str(this.area());
+    }
+}
+
+class Circle extends Shape {
+    let r = 1;
+    fn init(r) {
+        super.init("circle");
+        this.r = r;
+    }
+    fn area() { return pi * this.r * this.r; }
+}
+
+class Rect extends Shape {
+    let w = 1;
+    let h = 1;
+    fn init(w, h) {
+        super.init("rect");
+        this.w = w;
+        this.h = h;
+    }
+    fn area() { return this.w * this.h; }
+}
+
+let shapes = [Circle(2), Rect(3, 4), Shape("unknown")];
+for s in shapes {
+    print(s.describe());       // 多态：area() 动态分派
+}
+
+// is_a：沿继承链判断类型
+print(is_a(shapes[0], Shape)); // true
+print(is_a(shapes[0], Circle)); // true
+
+// 类模式匹配支持子类
+for s in shapes {
+    match s {
+        Circle(r) => print("a circle with r=" + str(r)),
+        Rect(w, h) => print("a rect " + str(w) + "x" + str(h)),
+        Shape(name) => print("a plain " + name),
+        _ => print("other")
+    }
+}

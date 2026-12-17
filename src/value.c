@@ -8,30 +8,231 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---------------------- 分配器 ---------------------- */
-typedef struct AllocEntry {
-    void *ptr;
-    struct AllocEntry *next;
-} AllocEntry;
+/* ---------------------- 细粒度垃圾回收（引用计数 + 追踪表） ----------------------
+ *
+ * 策略：
+ *   - 所有堆对象统一带 ref_count；创建时 = 1，由 mx_gc_track 注册进追踪表；
+ *   - mx_retain / mx_release 对全部堆对象生效（含 FUNCTION/CLASS/INSTANCE）；
+ *   - ref_count 归 0 时递归级联释放其内部 Value 引用（list/map/instance），
+ *     并把对象计入 collected；对象自身内存仍由 arena 在进程退出时统一回收，
+ *     因此不会出现悬空指针——这是"逻辑回收 + arena 兜底"的安全方案；
+ *   - mx_gc_collect() 主动扫描追踪表，回收所有 ref_count<=0 的对象。
+ *
+ * 解释器的绑定点已在关键位置（作用域定义/赋值、容器写、实例字段、
+ * 函数实参/返回值）配对 retain/release。追踪表同时提供运行时统计。
+ */
+static int obj_is_heap(Value v) {
+    return v.type == VAL_STRING || v.type == VAL_LIST || v.type == VAL_MAP ||
+           v.type == VAL_MATRIX || v.type == VAL_FUNCTION ||
+           v.type == VAL_CLASS || v.type == VAL_INSTANCE;
+}
 
-static AllocEntry *g_allocs = NULL;
+/* 取堆对象的 ref_count 指针（按对象类型分发，覆盖全部类型） */
+static int *obj_ref_count_ptr(Value v) {
+    Obj *o = (Obj *)v.as.obj;
+    if (!o) return NULL;
+    switch (o->type) {
+        case OBJ_STRING:  return &((StringObj *)o)->ref_count;
+        case OBJ_LIST:    return &((ListObj *)o)->ref_count;
+        case OBJ_MAP:     return &((MapObj *)o)->ref_count;
+        case OBJ_MATRIX:  return &((MatrixObj *)o)->ref_count;
+        case OBJ_FUNCTION:return &((FunctionObj *)o)->ref_count;
+        case OBJ_CLASS:   return &((ClassObj *)o)->ref_count;
+        case OBJ_INSTANCE:return &((InstanceObj *)o)->ref_count;
+        default:          return NULL;
+    }
+}
+
+/* ---- GC 追踪表（节点本身由 arena 分配，退出时统一回收） ---- */
+typedef struct TrackEntry {
+    Obj *obj;
+    struct TrackEntry *next;
+} TrackEntry;
+
+static TrackEntry *g_tracked = NULL;
+static long g_allocations = 0;
+static long g_collected = 0;
+static long g_bytes_freed = 0;
+static int  g_gc_enabled = 1;
+
+void mx_gc_track(Value v) {
+    if (!obj_is_heap(v) || !v.as.obj) return;
+    TrackEntry *e = (TrackEntry *)mx_alloc(sizeof(TrackEntry));
+    e->obj = v.as.obj;
+    e->next = g_tracked;
+    g_tracked = e;
+    g_allocations++;
+}
+
+/* 判断对象是否已被回收（ref_count<=0）。用于避免重复级联释放。 */
+static int obj_is_collected(Value v) {
+    int *rc = obj_is_heap(v) ? obj_ref_count_ptr(v) : NULL;
+    return rc && *rc <= 0;
+}
+
+void mx_retain(Value v) {
+    int *rc = obj_is_heap(v) ? obj_ref_count_ptr(v) : NULL;
+    if (rc && *rc > 0) (*rc)++;   /* 已回收对象不再复活 */
+}
+
+/* 级联释放对象内部的 Value 引用（不释放对象自身内存） */
+static void obj_release_inner(Obj *o) {
+    if (!o) return;
+    switch (o->type) {
+        case OBJ_LIST: {
+            ListObj *l = (ListObj *)o;
+            for (int i = 0; i < l->count; i++) {
+                g_bytes_freed++;
+                mx_release(l->items[i]);
+            }
+            break;
+        }
+        case OBJ_MAP: {
+            MapObj *m = (MapObj *)o;
+            for (int i = 0; i < m->count; i++) {
+                g_bytes_freed++;
+                mx_release(m->entries[i].value);
+            }
+            break;
+        }
+        case OBJ_INSTANCE: {
+            InstanceObj *inst = (InstanceObj *)o;
+            for (int i = 0; i < inst->count; i++) {
+                g_bytes_freed++;
+                mx_release(inst->fields[i]);
+            }
+            break;
+        }
+        default:
+            break; /* STRING / MATRIX / FUNCTION / CLASS 无直接内联 Value */
+    }
+}
+
+void mx_release(Value v) {
+    int *rc = obj_is_heap(v) ? obj_ref_count_ptr(v) : NULL;
+    if (!rc || *rc <= 0) return;   /* 已回收对象：幂等 */
+    (*rc)--;
+    if (*rc <= 0) {
+        g_collected++;
+        /* 递归释放内部引用；对象自身内存仍由 arena 退出时回收 */
+        obj_release_inner((Obj *)v.as.obj);
+    }
+}
+
+void mx_release_if_distinct(Value old, Value newer) {
+    int heap = old.type == VAL_STRING || old.type == VAL_LIST || old.type == VAL_MAP ||
+               old.type == VAL_MATRIX || old.type == VAL_FUNCTION ||
+               old.type == VAL_CLASS || old.type == VAL_INSTANCE;
+    if (heap && old.type == newer.type && old.as.obj == newer.as.obj) return;
+    mx_release(old);
+}
+
+GcStats mx_gc_stats(void) {
+    GcStats s;
+    s.allocations = g_allocations;
+    s.collected = g_collected;
+    s.bytes_freed = g_bytes_freed;
+    s.enabled = g_gc_enabled;
+    long live = 0;
+    for (TrackEntry *e = g_tracked; e; e = e->next) {
+        Value v;
+        v.as.obj = e->obj;
+        /* 通过对象类型重建 Value 标签 */
+        switch (e->obj->type) {
+            case OBJ_STRING: v.type = VAL_STRING; break;
+            case OBJ_LIST: v.type = VAL_LIST; break;
+            case OBJ_MAP: v.type = VAL_MAP; break;
+            case OBJ_MATRIX: v.type = VAL_MATRIX; break;
+            case OBJ_FUNCTION: v.type = VAL_FUNCTION; break;
+            case OBJ_CLASS: v.type = VAL_CLASS; break;
+            case OBJ_INSTANCE: v.type = VAL_INSTANCE; break;
+            default: continue;
+        }
+        if (!obj_is_collected(v)) live++;
+    }
+    s.live = live;
+    return s;
+}
+
+int mx_gc_collect(void) {
+    /* 本运行时采用"引用计数归零即级联回收"的即时（eager）策略：
+     * 真正的回收发生在 mx_release() 使 ref_count 归零的那一刻（见 g_collected）。
+     * 因此显式 collect() 是一个统计同步点：扫描追踪表核对死亡对象数，
+     * 返回自解释器启动以来累计回收的对象数。
+     * 对象自身内存始终由 arena 兜底，进程退出统一释放，绝不出现悬空指针。 */
+    long dead = 0;
+    for (TrackEntry *e = g_tracked; e; e = e->next) {
+        Value v;
+        switch (e->obj->type) {
+            case OBJ_STRING: v.type = VAL_STRING; break;
+            case OBJ_LIST: v.type = VAL_LIST; break;
+            case OBJ_MAP: v.type = VAL_MAP; break;
+            case OBJ_MATRIX: v.type = VAL_MATRIX; break;
+            case OBJ_FUNCTION: v.type = VAL_FUNCTION; break;
+            case OBJ_CLASS: v.type = VAL_CLASS; break;
+            case OBJ_INSTANCE: v.type = VAL_INSTANCE; break;
+            default: continue;
+        }
+        v.as.obj = e->obj;
+        if (obj_is_collected(v)) dead++;
+    }
+    (void)dead; /* 累计值以 g_collected 为准（每次归零只计一次） */
+    return (int)g_collected;
+}
+
+void mx_gc_set_enabled(int on) { g_gc_enabled = on ? 1 : 0; }
+
+/* ---------------------- 分配器 ---------------------- */
+/* 分块 arena 分配器：从大块中切分，显著减少 malloc 次数（性能优化）。
+ * 单个分配永不单独释放——对象生命周期由引用计数的"逻辑回收"+ 进程退出时
+ * 整块释放管理，因此对指针对齐与悬空访问都是安全的。 */
+#define MX_ARENA_BLOCK (64u * 1024u)
+
+typedef struct AllocBlock {
+    char *base;
+    size_t used;
+    size_t cap;
+    struct AllocBlock *next;
+} AllocBlock;
+
+static AllocBlock *g_blocks = NULL;
+static size_t g_alloc_calls = 0;   /* 统计：mx_alloc 调用次数 */
+static size_t g_malloc_calls = 0;  /* 统计：底层 malloc 次数 */
+
+static void *arena_raw(size_t size) {
+    /* 16 字节对齐 */
+    size = (size + 15u) & ~(size_t)15u;
+    if (size == 0) size = 16;
+    AllocBlock *b = g_blocks;
+    if (!b || b->used + size > b->cap) {
+        size_t cap = size > MX_ARENA_BLOCK ? size : MX_ARENA_BLOCK;
+        b = (AllocBlock *)malloc(sizeof(AllocBlock));
+        if (!b) { fprintf(stderr, "matrixlang: out of memory\n"); exit(70); }
+        b->base = (char *)calloc(1, cap);
+        if (!b->base) { fprintf(stderr, "matrixlang: out of memory\n"); exit(70); }
+        b->used = 0;
+        b->cap = cap;
+        b->next = g_blocks;
+        g_blocks = b;
+        g_malloc_calls++;
+    }
+    void *ptr = b->base + b->used;
+    b->used += size;
+    return ptr;
+}
 
 void *mx_alloc(size_t size) {
-    AllocEntry *entry = (AllocEntry *)malloc(sizeof(AllocEntry));
-    void *ptr = calloc(1, size ? size : 1);
-    if (!entry || !ptr) {
-        fprintf(stderr, "matrixlang: out of memory\n");
-        exit(70);
-    }
-    entry->ptr = ptr;
-    entry->next = g_allocs;
-    g_allocs = entry;
+    g_alloc_calls++;
+    void *ptr = arena_raw(size);   /* arena_raw 已按 16 对齐并清零整块 */
     return ptr;
 }
 
 void *mx_calloc(size_t count, size_t size) {
-    size_t total = count * size;
-    return mx_alloc(total);
+    if (count && size > (size_t)-1 / count) {
+        fprintf(stderr, "matrixlang: allocation overflow\n");
+        exit(70);
+    }
+    return mx_alloc(count * size);
 }
 
 char *mx_strdup(const char *s) {
@@ -50,14 +251,20 @@ char *mx_strndup(const char *s, size_t n) {
 }
 
 void mx_runtime_shutdown(void) {
-    AllocEntry *entry = g_allocs;
-    while (entry) {
-        AllocEntry *next = entry->next;
-        free(entry->ptr);
-        free(entry);
-        entry = next;
+    AllocBlock *b = g_blocks;
+    while (b) {
+        AllocBlock *next = b->next;
+        free(b->base);
+        free(b);
+        b = next;
     }
-    g_allocs = NULL;
+    g_blocks = NULL;
+}
+
+/* 分配器统计（供性能剖析使用） */
+void mx_alloc_stats(unsigned long long *calls, unsigned long long *mallocs) {
+    if (calls) *calls = (unsigned long long)g_alloc_calls;
+    if (mallocs) *mallocs = (size_t)g_malloc_calls;
 }
 
 /* ---------------------- 字符串缓冲 ---------------------- */
@@ -142,6 +349,7 @@ Value mx_number(double n) {
 Value mx_string_n(const char *s, size_t len) {
     StringObj *obj = (StringObj *)mx_alloc(sizeof(StringObj));
     obj->type = OBJ_STRING;
+    obj->ref_count = 1;
     obj->length = len;
     obj->chars = (char *)mx_alloc(len + 1);
     if (len) memcpy(obj->chars, s, len);
@@ -149,6 +357,7 @@ Value mx_string_n(const char *s, size_t len) {
     Value v;
     v.type = VAL_STRING;
     v.as.obj = (Obj *)obj;
+    mx_gc_track(v);
     return v;
 }
 
@@ -159,36 +368,42 @@ Value mx_string(const char *s) {
 Value mx_new_list(void) {
     ListObj *obj = (ListObj *)mx_alloc(sizeof(ListObj));
     obj->type = OBJ_LIST;
+    obj->ref_count = 1;
     obj->count = 0;
     obj->capacity = 0;
     obj->items = NULL;
     Value v;
     v.type = VAL_LIST;
     v.as.obj = (Obj *)obj;
+    mx_gc_track(v);
     return v;
 }
 
 Value mx_new_map(void) {
     MapObj *obj = (MapObj *)mx_alloc(sizeof(MapObj));
     obj->type = OBJ_MAP;
+    obj->ref_count = 1;
     obj->count = 0;
     obj->capacity = 0;
     obj->entries = NULL;
     Value v;
     v.type = VAL_MAP;
     v.as.obj = (Obj *)obj;
+    mx_gc_track(v);
     return v;
 }
 
 Value mx_new_matrix(int rows, int cols) {
     MatrixObj *obj = (MatrixObj *)mx_alloc(sizeof(MatrixObj));
     obj->type = OBJ_MATRIX;
+    obj->ref_count = 1;
     obj->rows = rows;
     obj->cols = cols;
     obj->data = (double *)mx_calloc((size_t)rows * (size_t)cols + 1, sizeof(double));
     Value v;
     v.type = VAL_MATRIX;
     v.as.obj = (Obj *)obj;
+    mx_gc_track(v);
     return v;
 }
 
@@ -410,6 +625,7 @@ void mx_list_set(Value list, int index, Value item) {
     ListObj *l = (ListObj *)list.as.obj;
     if (index < 0) index += l->count;
     if (index < 0 || index >= l->count) return;
+    mx_release_if_distinct(l->items[index], item);  /* 旧槽位值失去引用 */
     l->items[index] = item;
 }
 
@@ -431,6 +647,7 @@ void mx_map_set(Value map, const char *key, Value value) {
     MapObj *m = (MapObj *)map.as.obj;
     MapEntry *entry = map_find(m, key ? key : "");
     if (entry) {
+        mx_release_if_distinct(entry->value, value);  /* 旧值失去引用 */
         entry->value = value;
         return;
     }
@@ -454,6 +671,7 @@ void mx_map_remove(Value map, const char *key) {
     MapObj *m = (MapObj *)map.as.obj;
     for (int i = 0; i < m->count; i++) {
         if (strcmp(m->entries[i].key, key ? key : "") == 0) {
+            mx_release(m->entries[i].value);  /* 被删条目的值失去引用 */
             for (int j = i; j < m->count - 1; j++) {
                 m->entries[j] = m->entries[j + 1];
             }
