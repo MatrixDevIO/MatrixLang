@@ -65,14 +65,14 @@ REPL 中输入 `.exit` 退出，`.help` 查看命令。
 
 ### 打包为独立 exe
 
-`mx compile` 把任意 `.mx` 脚本打包成**脱离 mx 解释器**也能运行的独立可执行文件（类似 PyInstaller / `deno compile`）。原理是把脚本源码转义成 C 字符串字面量，与解释器核心源码一起重新编译成 exe。
+`mx compile` 把任意 `.mx` 脚本打包成**脱离 mx 解释器、也无需任何 C 编译器**即可运行的独立可执行文件。原理是复制解释器二进制本体，并把脚本源码附加到文件尾部（追加长度与魔数标记）；打包后的 exe 启动时自动识别尾部内嵌脚本并直接执行。整个过程是纯文件操作，不调用 `cl` / `gcc` / `clang`。
 
 ```bash
 mx compile programs/hello.mx                   # 默认输出 hello.exe
 mx compile programs/hello.mx -o build/app.exe  # 指定输出路径
 ```
 
-打包后的 exe 直接运行即可：
+打包后的 exe 直接运行即可，无需本机安装 Visual Studio 或任何编译工具链：
 
 ```bash
 ./build/app.exe
@@ -82,7 +82,7 @@ mx compile programs/hello.mx -o build/app.exe  # 指定输出路径
 # ...
 ```
 
-前置条件：当前终端需要能调用本机 C 编译器（`cl` / `gcc` / `clang`）。Windows 下请在 **VS 开发者命令行 / PowerShell** 中运行，让 `cl.exe` 与 `INCLUDE` 环境变量就位。
+> 打包后的 exe 会直接运行内嵌脚本，不再接受 `run` / `check` 等 CLI 子命令；命令行参数仍可通过 `args()` 读取。
 
 ---
 
