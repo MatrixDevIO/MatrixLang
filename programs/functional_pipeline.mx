@@ -1,0 +1,50 @@
+// 函数式管线示例：从原始记录到统计报表
+//
+// 展示：lambda、高阶函数、管道运算符 |>、模式匹配、fold。
+
+let orders = [
+    {id: 1, customer: "ada", amount: 120, region: "east"},
+    {id: 2, customer: "linus", amount: 80, region: "west"},
+    {id: 3, customer: "ada", amount: 240, region: "east"},
+    {id: 4, customer: "grace", amount: 60, region: "north"},
+    {id: 5, customer: "linus", amount: 310, region: "west"}
+];
+
+let big_orders = orders |> filter(|o| o.amount >= 100);
+print("金额 >= 100 的订单: " + str(len(big_orders)));
+
+let by_customer = big_orders |> fold({}, |acc, o| {
+    let current = acc.get(o.customer);
+    if (current == null) {
+        acc.set(o.customer, o.amount);
+    } else {
+        acc.set(o.customer, current + o.amount);
+    }
+    return acc;
+});
+
+print("按客户汇总:");
+for [name, total] in by_customer {
+    print("  " + name + ": " + str(total));
+}
+
+let ranked = by_customer.keys()
+    |> map(|name| {name: name, total: by_customer.get(name)})
+    |> sort_by(|row| -row.total);
+
+print("排行:");
+for row in ranked {
+    print("  " + row.name + " -> " + str(row.total));
+}
+
+let label = |total| match total {
+    0 => "none",
+    t if t > 200 => "big",
+    _ => "normal"
+};
+print("label(260) = " + label(260));
+print("label(90) = " + label(90));
+
+let total_all = orders.fold(0, |acc, o| acc + o.amount);
+let avg = total_all / len(orders);
+print("总金额 " + str(total_all) + "，平均 " + str(avg));

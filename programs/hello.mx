@@ -1,0 +1,20 @@
+// MatrixLang 第一个程序
+let name = "Matrix";
+let version = 0.1;
+
+print("Hello, " + name + "!");
+print("version " + str(version));
+
+fn greet(who) {
+    return "Hi, " + who;
+}
+
+print(greet("world"));
+
+let double = |x| x * 2;
+print(double(21));
+
+let numbers = [1, 2, 3, 4, 5];
+let squares = numbers.map(|n| n * n);
+print(squares);
+print(squares |> filter(|n| n > 5));

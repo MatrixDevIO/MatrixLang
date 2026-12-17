@@ -1,0 +1,57 @@
+// 错误处理示例：try / catch / finally / throw
+
+fn parse_port(text) {
+    if (text == "0") {
+        throw "port must not be zero";
+    }
+    return num(text);
+}
+
+fn safe_port(text) {
+    try {
+        return parse_port(text);
+    } catch e {
+        return -1;
+    } finally {
+        print("  (finally) 处理过 " + text);
+    }
+}
+
+print("safe_port(\"8080\") = " + str(safe_port("8080")));
+print("safe_port(\"0\") = " + str(safe_port("0")));
+
+try {
+    let x = 1 + "two";
+    print(x);
+} catch e {
+    print("捕获运行时错误: " + e.message);
+}
+
+try {
+    throw {code: 42, message: "structured error"};
+} catch e {
+    print("捕获自定义错误: code=" + str(e.code) + " message=" + e.message);
+}
+
+let resources = [];
+try {
+    resources.push("open-1");
+    resources.push("open-2");
+    error("something went wrong");
+} catch e {
+    print("清理前资源数: " + str(len(resources)));
+} finally {
+    resources.clear();
+    print("清理后资源数: " + str(len(resources)));
+}
+
+fn assert_positive(n) {
+    assert(n > 0, "n must be positive");
+    return n;
+}
+
+try {
+    assert_positive(-1);
+} catch e {
+    print("断言失败: " + e.message);
+}

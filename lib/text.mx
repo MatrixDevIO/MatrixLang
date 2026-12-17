@@ -1,0 +1,84 @@
+// MatrixLang 标准库 —— 文本扩展
+//
+// 用法：import "lib/text.mx" as text
+
+fn words(s) {
+    return s.trim().split(" ");
+}
+
+fn word_count(s) {
+    return len(words(s));
+}
+
+fn title_case(s) {
+    let parts = words(s);
+    let result = [];
+    for part in parts {
+        result.push(part.upper().slice(0, 1) + part.slice(1).lower());
+    }
+    return result.join(" ");
+}
+
+fn snake_case(s) {
+    let parts = words(s);
+    let result = [];
+    for part in parts {
+        result.push(part.lower());
+    }
+    return result.join("_");
+}
+
+fn camel_case(s) {
+    let parts = words(s);
+    let result = "";
+    let first = true;
+    for part in parts {
+        let lowered = part.lower();
+        if (first) {
+            result = result + lowered;
+            first = false;
+        } else {
+            result = result + lowered.slice(0, 1).upper() + lowered.slice(1);
+        }
+    }
+    return result;
+}
+
+fn reverse_words(s) {
+    let parts = words(s);
+    let result = [];
+    let i = len(parts) - 1;
+    while (i >= 0) {
+        result.push(parts[i]);
+        i = i - 1;
+    }
+    return result.join(" ");
+}
+
+fn is_palindrome(s) {
+    let cleaned = s.trim().lower().replace(" ", "");
+    return cleaned == cleaned.reverse();
+}
+
+fn pad_left(s, width) {
+    let result = s;
+    while (len(result) < width) {
+        result = " " + result;
+    }
+    return result;
+}
+
+fn pad_right(s, width) {
+    let result = s;
+    while (len(result) < width) {
+        result = result + " ";
+    }
+    return result;
+}
+
+fn truncate(s, width) {
+    if (len(s) <= width) {
+        return s;
+    }
+    return s.slice(0, width) + "...";
+}

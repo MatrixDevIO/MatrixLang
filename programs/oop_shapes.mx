@@ -1,0 +1,80 @@
+// 类与实例示例：几何图形
+//
+// 展示：class、字段、init、this、方法、实例上的模式匹配。
+// 注意：MatrixLang 0.1 还没有类继承，公共行为用自由函数实现。
+
+class Rect {
+    let name = "矩形";
+    let w = 0;
+    let h = 0;
+
+    fn init(w, h) {
+        this.w = w;
+        this.h = h;
+    }
+
+    fn area() {
+        return this.w * this.h;
+    }
+
+    fn perimeter() {
+        return 2 * (this.w + this.h);
+    }
+
+    fn scaled(k) {
+        return Rect(this.w * k, this.h * k);
+    }
+}
+
+class Square {
+    let name = "正方形";
+    let side = 0;
+
+    fn init(side) {
+        this.side = side;
+    }
+
+    fn area() {
+        return this.side * this.side;
+    }
+
+    fn perimeter() {
+        return 4 * this.side;
+    }
+}
+
+// 面向对象 + 函数式：用自由函数补上「继承」暂时做不到的部分
+fn describe(shape) {
+    return match shape {
+        Rect(w, h) => shape.name + "(" + str(w) + "x" + str(h) + ") 面积=" + str(shape.area()),
+        Square(side) => shape.name + "(" + str(side) + ") 面积=" + str(shape.area()),
+        _ => "未知图形"
+    };
+}
+
+fn total_area(shapes) {
+    return shapes.fold(0, |acc, s| acc + s.area());
+}
+
+let shapes = [Rect(3, 4), Square(5), Rect(2, 2)];
+for shape in shapes {
+    print(describe(shape));
+}
+print("总面积: " + str(total_area(shapes)));
+
+let bigger = Rect(3, 4).scaled(2);
+print("放大后: " + describe(bigger));
+
+print("周长:");
+for shape in shapes {
+    print("  " + shape.name + " -> " + str(shape.perimeter()));
+}
+
+print("类型判定:");
+for shape in shapes {
+    print("  " + shape.name + " -> " + match shape {
+        Rect(w, h) => "w=" + str(w) + " h=" + str(h),
+        Square(side) => "side=" + str(side),
+        _ => "unknown"
+    });
+}

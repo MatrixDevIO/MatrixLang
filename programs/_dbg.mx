@@ -1,0 +1,5 @@
+let x = 0;
+print(match x { 0 => "zero", _ => "other" });
+print(match 1 { 0 => "zero", 1 => "one", _ => "other" });
+print(match "s" { "s" => "str", _ => "other" });
+print(match true { true => "yes", _ => "no" });

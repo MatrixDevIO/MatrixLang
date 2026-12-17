@@ -1,0 +1,24 @@
+// 标准库与模块系统演示
+import "lib/math.mx" as math
+import "lib/text.mx" as text
+import "lib/matrix.mx" as mat
+
+print("gcd(84, 36) = " + str(math.gcd(84, 36)));
+print("factorial(6) = " + str(math.factorial(6)));
+print("is_prime(97) = " + str(math.is_prime(97)));
+print("mean([2,4,6]) = " + str(math.mean([2, 4, 6])));
+print("median([3,1,2]) = " + str(math.median([3, 1, 2])));
+
+print(text.title_case("matrix language rocks"));
+print(text.snake_case("Matrix Language Rocks"));
+print(text.camel_case("matrix language rocks"));
+print("words: " + str(text.word_count("one two three")));
+print("palindrome: " + str(text.is_palindrome("Never odd or even")));
+print(text.pad_left("7", 3) + "|");
+
+let id = mat.identity(3);
+print("identity:");
+print(id);
+print("id * id =");
+print(id * id);
+print("dot([1,2],[3,4]) = " + str(mat.dot([1, 2], [3, 4])));

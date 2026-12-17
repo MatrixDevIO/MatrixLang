@@ -1,0 +1,105 @@
+// MatrixLang 特性总览：变量、函数、闭包、类、模式匹配、矩阵、错误处理
+let counter = 0;
+
+fn make_adder(n) {
+    return |x| x + n;
+}
+
+let add5 = make_adder(5);
+print("adder: " + str(add5(10)));
+
+class Point {
+    let x = 0;
+    let y = 0;
+
+    fn init(x, y) {
+        this.x = x;
+        this.y = y;
+    }
+
+    fn norm2() {
+        return this.x * this.x + this.y * this.y;
+    }
+
+    fn to_string() {
+        return "(" + str(this.x) + ", " + str(this.y) + ")";
+    }
+}
+
+let p = Point(3, 4);
+print("point: " + p.to_string());
+print("norm2: " + str(p.norm2()));
+
+fn describe(value) {
+    return match value {
+        0 => "zero",
+        1 | 2 | 3 => "small",
+        "hi" => "greeting",
+        [a, b] => "pair " + str(a) + "," + str(b),
+        {name: n} => "record " + n,
+        Point(x, y) => "point " + str(x) + "," + str(y),
+        _ => "other"
+    };
+}
+
+print(describe(0));
+print(describe(2));
+print(describe("hi"));
+print(describe([7, 8]));
+print(describe({name: "ada"}));
+print(describe(p));
+print(describe(99));
+
+let m = matrix([[1, 2, 3], [4, 5, 6]]);
+print("shape: " + str(m.shape()));
+print("transpose: " + str(m.transpose()));
+print("element: " + str(m.get(1, 2)));
+let identity = matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+print("product: " + str(m * identity));
+
+let total = 0;
+for i in range(1, 5) {
+    total = total + i;
+}
+print("sum 1..4: " + str(total));
+
+let i = 0;
+while (i < 3) {
+    i = i + 1;
+}
+print("while: " + str(i));
+
+try {
+    throw "boom";
+} catch err {
+    print("caught: " + err);
+}
+
+try {
+    let x = 1 + "two";
+} catch err {
+    print("error: " + err.message);
+}
+
+let person = {name: "Ada", age: 36};
+print("name: " + person.name);
+person.age = 37;
+print("age: " + str(person.age));
+print("keys: " + str(person.keys()));
+print("values: " + str(person.values()));
+
+let text = "Matrix Lang";
+print(text.upper());
+print(text.split(" "));
+print(text.index_of("Lang"));
+print("  pad  ".trim());
+
+fn sum_all(xs, init) {
+    return xs.fold(init, |acc, x| acc + x);
+}
+print("fold: " + str(sum_all([1, 2, 3, 4], 0)));
+
+let maybe = null;
+print(maybe ?? "fallback");
+
+print("template: " + str(1 + 2) + " and " + str([1, 2]));

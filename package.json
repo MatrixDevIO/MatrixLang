@@ -1,0 +1,18 @@
+{
+  "name": "matrixlang",
+  "version": "0.1.0",
+  "description": "MatrixLang - a multi-paradigm (scripting + functional) programming language",
+  "type": "module",
+  "bin": {
+    "mx": "bin/mx.js"
+  },
+  "scripts": {
+    "test": "node --test tests/",
+    "repl": "node bin/mx.js repl",
+    "demo": "node bin/mx.js run examples/hello.mx"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

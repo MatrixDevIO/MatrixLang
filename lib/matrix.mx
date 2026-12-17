@@ -1,0 +1,78 @@
+// MatrixLang 标准库 —— 矩阵扩展
+//
+// 用法：import "lib/matrix.mx" as mat
+
+fn identity(n) {
+    let rows = [];
+    let r = 0;
+    while (r < n) {
+        let row = [];
+        let c = 0;
+        while (c < n) {
+            if (r == c) {
+                row.push(1);
+            } else {
+                row.push(0);
+            }
+            c = c + 1;
+        }
+        rows.push(row);
+        r = r + 1;
+    }
+    return matrix(rows);
+}
+
+fn zeros(rows, cols) {
+    let result = [];
+    let r = 0;
+    while (r < rows) {
+        let row = [];
+        let c = 0;
+        while (c < cols) {
+            row.push(0);
+            c = c + 1;
+        }
+        result.push(row);
+        r = r + 1;
+    }
+    return matrix(result);
+}
+
+fn ones(rows, cols) {
+    return zeros(rows, cols) * 1;
+}
+
+fn diagonal(n) {
+    return identity(n);
+}
+
+fn scale(m, k) {
+    return m * k;
+}
+
+fn multiply(a, b) {
+    return a * b;
+}
+
+fn dot(a, b) {
+    if (len(a) != len(b)) {
+        error("dot() needs vectors of the same length");
+    }
+    let total = 0;
+    let i = 0;
+    while (i < len(a)) {
+        total = total + a[i] * b[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn power(m, k) {
+    let result = identity(m.shape()[0]);
+    let i = 0;
+    while (i < k) {
+        result = result * m;
+        i = i + 1;
+    }
+    return result;
+}
